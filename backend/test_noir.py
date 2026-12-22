@@ -1,89 +1,123 @@
+"""Noir prover wrapper tests with an injected fake subprocess runner (#1693).
+
+No real toolchain is invoked: every test passes ``runner=`` and uses
+synthetic decimal secrets.
+"""
+
 import json
+import subprocess
 
 import pytest
 
-from noir import (
-    NoirRunnerError,
-    NoirRunnerResult,
-    NoirRunnerTimeout,
-    convert_video_hash_to_field_halves,
-    run_noir_generator,
-    split_hash_into_field_halves_binary,
-)
+import noir
+from verifier_inputs import MAX_AGGREGATION_SIZE
+
+CREDENTIAL = "12345"
+NULLIFIER = "67890"
+VIDEO_HASH = "00000000000000000000000000000001" + "000000000000000000000000000000ff"
 
 
-def test_split_hash_into_field_halves_binary_splits_evenly():
-    left, right = split_hash_into_field_halves_binary("0x0001000200030004")
-    assert (left, right) == ("429496730", "429496740")
+class FakeRunner:
+    def __init__(self, returncode=0, stdout="", stderr="", exc=None):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+        self.exc = exc
+        self.calls = []
+
+    def __call__(self, cmd, **kwargs):
+        self.calls.append((cmd, kwargs))
+        if self.exc is not None:
+            raise self.exc
+        return subprocess.CompletedProcess(cmd, self.returncode, self.stdout, self.stderr)
 
 
-def test_convert_video_hash_to_field_halves_handles_short_hash():
-    left, right = convert_video_hash_to_field_halves("ff01")
-    assert (left, right) == ("255", "1")
+@pytest.fixture(autouse=True)
+def _no_input_validation(monkeypatch):
+    monkeypatch.setattr(noir, "validate_prover_inputs", None)
 
 
-@pytest.mark_parametrize(
-    "hash_hex",
-    ["", "abc", "0x", "zzzz"],
-)
-def test_split_hash_rejects_invalid_input(hash_hex):
-    with pytest.raises(ValueError):
-        split_hash_into_field_halves_binary(hash_hex)
+def test_silent_witness_parses_json_line_among_logs():
+    runner = FakeRunner(stdout='compiling...\n{"proof": "abc", "publicInputs": ["1"]}\ndone\n')
+    result = noir.generate_silent_witness(VIDEO_HASH, CREDENTIAL, NULLIFIER, runner=runner)
+    assert result == {"proof": "abc", "publicInputs": ["1"]}
+    cmd, kwargs = runner.calls[0]
+    assert VIDEO_HASH in cmd
+    assert kwargs["timeout"] == noir.DEFAULT_NOIR_PROOF_TIMEOUT_SECONDS
+    assert kwargs["check"] is False
 
 
-def test_run_noir_generator_returns_parsed_json():
-    calls = []
-
-    def fake_runner(command, timeout):
-        calls.append((command, timeout))
-        return NoirRunnerResult(returncode=0, stdout=json.dumps({"fields": ["1", "2"]}))
-
-    result = run_noir_generator(
-        ["noir-generator", "--input", "fixture"],
-        runner=fake_runner,
-        timeout=12.5,
-    )
-
-    assert result == {"fields": ["1", "2"]}
-    assert calls == [(["noir-generator", "--input", "fixture"], 12.5)]
+def test_silent_witness_splits_hash_into_decimal_halves(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(noir, "validate_prover_inputs", lambda inputs, **_: seen.update(inputs))
+    noir.generate_silent_witness(VIDEO_HASH, CREDENTIAL, NULLIFIER, runner=FakeRunner(stdout="{}"))
+    assert seen["video_hash_hi"] == "1"
+    assert seen["video_hash_lo"] == "255"
+    assert seen["credential_secret"] == CREDENTIAL
 
 
-def test_run_noir_generator_raises_on_non_zero_exit():
-    def fake_runner(command, timeout):
-        return NoirRunnerResult(returncode=2, stdout="", stderr="boom")
+def test_silent_witness_rejects_invalid_inputs_before_running(monkeypatch):
+    def reject(_inputs, **_):
+        raise ValueError("bad field")
 
-    with pytest.raises(NoirRunnerError, match="exited with code 2: boom"):
-        run_noir_generator(["generator"], runner=fake_runner)
-
-
-@pytest.mark_parametrize("stdout", ["", "  \n"])
-def test_run_noir_generator_raises_on_missing_json(stdout):
-    def fake_runner(command, timeout):
-        return NoirRunnerResult(returncode=0, stdout=stdout)
-
-    with pytest.raises(NoirRunnerError, match="no JSON output"):
-        run_noir_generator(["generator"], runner=fake_runner)
+    monkeypatch.setattr(noir, "validate_prover_inputs", reject)
+    runner = FakeRunner(stdout="{}")
+    with pytest.raises(ValueError, match="Invalid prover inputs"):
+        noir.generate_silent_witness(VIDEO_HASH, CREDENTIAL, NULLIFIER, runner=runner)
+    assert runner.calls == []
 
 
-def test_run_noir_generator_raises_on_invalid_json():
-    def fake_runner(command, timeout):
-        return NoirRunnerResult(returncode=0, stdout="not json")
-
-    with pytest.raises(NoirRunnerError, match="invalid JSON"):
-        run_noir_generator(["generator"], runner=fake_runner)
-
-
-def test_run_noir_generator_propagates_timeout():
-    def fake_runner(command, timeout):
-        raise NoirRunnerTimeout("timed out")
-
-    with pytest.raises(NoirRunnerTimeout, match="timed out"):
-        run_noir_generator(["generator"], runner=fake_runner, timeout=0.01)
+def test_silent_witness_non_zero_exit_reports_stderr():
+    with pytest.raises(RuntimeError, match="nargo failed"):
+        noir.generate_silent_witness(
+            VIDEO_HASH, CREDENTIAL, NULLIFIER, runner=FakeRunner(returncode=1, stderr="nargo failed\n")
+        )
 
 
-def test_run_noir_generator_converts_subprocess_timeout_exception():
-    def fake_runner(command, timeout):
-        raise subprocess.TimeoutExpired("expired")
+def test_silent_witness_non_zero_exit_without_output_uses_default_message():
+    with pytest.raises(RuntimeError, match="Noir proof generation failed"):
+        noir.generate_silent_witness(VIDEO_HASH, CREDENTIAL, NULLIFIER, runner=FakeRunner(returncode=2))
 
-    with pytest.raises(NoirRunnerTimeout, match="expired"):
-        run_noir_generator(["generator"], runner=fake_runner)
+
+def test_silent_witness_missing_json_raises():
+    with pytest.raises(RuntimeError, match="did not return JSON"):
+        noir.generate_silent_witness(VIDEO_HASH, CREDENTIAL, NULLIFIER, runner=FakeRunner(stdout="no json here\n"))
+
+
+def test_silent_witness_timeout_is_forwarded_and_propagates():
+    runner = FakeRunner(exc=subprocess.TimeoutExpired(cmd="powershell", timeout=3))
+    with pytest.raises(subprocess.TimeoutExpired):
+        noir.generate_silent_witness(VIDEO_HASH, CREDENTIAL, NULLIFIER, timeout_seconds=3, runner=runner)
+    assert runner.calls[0][1]["timeout"] == 3
+
+
+@pytest.mark.parametrize("count", [0, MAX_AGGREGATION_SIZE + 1])
+def test_aggregation_rejects_out_of_bounds_batch_without_running(count):
+    runner = FakeRunner(stdout="{}")
+    with pytest.raises(ValueError, match="Batch size must be between"):
+        noir.generate_aggregated_proof([VIDEO_HASH] * count, CREDENTIAL, NULLIFIER, runner=runner)
+    assert runner.calls == []
+
+
+@pytest.mark.parametrize("count", [1, MAX_AGGREGATION_SIZE])
+def test_aggregation_accepts_bounds_and_sends_secrets_on_stdin(count):
+    runner = FakeRunner(stdout='{"aggregated": true}\n')
+    result = noir.generate_aggregated_proof([VIDEO_HASH] * count, CREDENTIAL, NULLIFIER, runner=runner)
+    assert result == {"aggregated": True}
+    cmd, kwargs = runner.calls[0]
+    assert CREDENTIAL not in cmd and NULLIFIER not in cmd
+    assert json.loads(kwargs["input"]) == {"credential_secret": CREDENTIAL, "nullifier_secret": NULLIFIER}
+    assert cmd.count(VIDEO_HASH) == count
+
+
+def test_aggregation_non_zero_exit_and_missing_json():
+    with pytest.raises(RuntimeError, match="Aggregated proof generation failed"):
+        noir.generate_aggregated_proof([VIDEO_HASH], CREDENTIAL, NULLIFIER, runner=FakeRunner(returncode=1))
+    with pytest.raises(RuntimeError, match="did not return JSON"):
+        noir.generate_aggregated_proof([VIDEO_HASH], CREDENTIAL, NULLIFIER, runner=FakeRunner(stdout="log only"))
+
+
+def test_aggregation_timeout_propagates():
+    runner = FakeRunner(exc=subprocess.TimeoutExpired(cmd="bash", timeout=1))
+    with pytest.raises(subprocess.TimeoutExpired):
+        noir.generate_aggregated_proof([VIDEO_HASH], CREDENTIAL, NULLIFIER, timeout_seconds=1, runner=runner)
